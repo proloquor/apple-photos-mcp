@@ -10,6 +10,7 @@ import { assertWritesEnabled } from "../utils/writeGate.js";
 import type {
   AddToAlbumResult,
   AlbumInfo,
+  CollectToAlbumResult,
   CreateAlbumResult,
   DuplicateGroupsResult,
   ExportResult,
@@ -17,6 +18,7 @@ import type {
   ImportPhotosResult,
   KeywordCount,
   LibraryInfo,
+  ListLabelsResult,
   PersonCount,
   PhotoBatchResult,
   PhotoDetail,
@@ -28,6 +30,7 @@ import type {
   SetPhotoDateResult,
   SetPhotoMetadataResult,
   ThumbnailResult,
+  WriteAlbumRef,
 } from "../types.js";
 
 /**
@@ -79,6 +82,7 @@ const CACHEABLE_COMMANDS = new Set([
   "list-folders",
   "list-keywords",
   "list-persons",
+  "list-labels",
 ]);
 
 /** Keep the cache tiny — it only needs to absorb repeat catalog lookups. */
@@ -106,6 +110,13 @@ const IMPORT_TIMEOUT_MS = 10 * 60 * 1000;
  * osxphotos projection; 2 minutes covers a large selection on a slow Mac.
  */
 const SELECTION_TIMEOUT_MS = 2 * 60 * 1000;
+
+/**
+ * UUIDs per add-to-album call when collect-to-album splits a large set. Matches
+ * the add-to-album tool's own documented cap, so each batch is a call the
+ * underlying tool would have accepted directly.
+ */
+const ALBUM_BATCH_SIZE = 100;
 
 /**
  * Parse and range-check a query `near` filter ("lat,lon,radiusKm") BEFORE the
@@ -321,6 +332,8 @@ export class PhotosManager {
       ["keyword", "--keyword"],
       ["person", "--person"],
       ["label", "--label"],
+      ["category", "--category"],
+      ["nearPhotos", "--near-photos"],
       ["folder", "--folder"],
       ["place", "--place"],
       ["year", "--year"],
@@ -366,6 +379,14 @@ export class PhotosManager {
     if (filters.newestFirst) args.push("--newest-first");
     // Post-filters (validated here so junk fails before a sidecar spawns).
     if (filters.near !== undefined) args.push(flagArg("--near", validateNear(filters.near)));
+    if (filters.nearPhotosRadiusKm !== undefined) {
+      // Only meaningful alongside nearPhotos — reject the silent no-op rather
+      // than letting a caller believe a radius they set is being applied.
+      if (!filters.nearPhotos?.length) {
+        throw new Error("nearPhotosRadiusKm requires nearPhotos to be set");
+      }
+      args.push(flagArg("--near-photos-radius", filters.nearPhotosRadiusKm));
+    }
     if (filters.minScore !== undefined) args.push(flagArg("--min-score", filters.minScore));
     if (filters.detectedText !== undefined) {
       args.push(flagArg("--detected-text", filters.detectedText));
@@ -458,6 +479,27 @@ export class PhotosManager {
     return this.run("list-persons", args, undefined, library);
   }
 
+  /**
+   * The library's ML label vocabulary (Photos' object detection), optionally
+   * narrowed by substring or by the labels a category resolves to. The
+   * discovery step that makes `label` / `category` filters usable — labels
+   * are machine-assigned, so there's no other way to learn what exists.
+   */
+  async listLabels(
+    opts: { limit?: number; contains?: string; category?: string[] } = {},
+    library?: string
+  ): Promise<ListLabelsResult> {
+    const args = this.libraryArgs(library);
+    if (opts.limit !== undefined) args.push(flagArg("--limit", opts.limit));
+    if (opts.contains !== undefined) args.push(flagArg("--contains", opts.contains));
+    for (const category of opts.category ?? []) {
+      args.push(flagArg("--category", category));
+    }
+    // Cacheable: the cache key folds in `args`, so each distinct
+    // limit/contains/category combination gets its own entry.
+    return this.run("list-labels", args, undefined, library);
+  }
+
   // ---------------------------------------------------------------------------
   // Write tools (opt-in, gated behind APPLE_PHOTOS_MCP_ENABLE_WRITES)
   // ---------------------------------------------------------------------------
@@ -504,6 +546,92 @@ export class PhotosManager {
       args.push(flagArg("--uuid", uuid));
     }
     return this.runWrite<AddToAlbumResult>("add-to-album", args, WRITE_TIMEOUT_MS);
+  }
+
+  /**
+   * File a whole result set into an album in one call: create the album if it
+   * doesn't exist, then add every UUID, splitting across as many add-to-album
+   * batches as the per-call cap requires.
+   *
+   * Curating an album is the natural end of a query, and query results are
+   * routinely larger than one add-to-album batch. Left to the caller, that
+   * means hand-rolled chunking where a mid-sequence failure leaves a
+   * half-filled album and no record of how far it got — so the batching lives
+   * here, and a partial failure reports exactly what was written first.
+   */
+  async collectToAlbum(
+    album: string,
+    uuids: string[],
+    opts: { folder?: string; createIfMissing?: boolean } = {}
+  ): Promise<CollectToAlbumResult> {
+    assertWritesEnabled();
+    // Dedupe up front: duplicates would otherwise inflate the batch count and
+    // land the same UUID in both `added` and `alreadyPresent`.
+    const requested = [...new Set(uuids)];
+    if (requested.length === 0) {
+      throw new Error("At least one UUID is required");
+    }
+
+    const createIfMissing = opts.createIfMissing ?? true;
+    let albumRef: WriteAlbumRef;
+    let albumCreated = false;
+
+    if (createIfMissing) {
+      // createAlbum is idempotent — an existing album of that name comes back
+      // with created=false rather than being duplicated.
+      const created = await this.createAlbum(album, opts.folder);
+      albumRef = created.album;
+      albumCreated = created.created;
+    } else {
+      // Resolve without creating: add-to-album fails clearly on a missing
+      // album, and the first batch below surfaces that error unchanged.
+      albumRef = { uuid: "", name: album, path: album };
+    }
+
+    // Target the album by UUID once we have one: a name lookup would be
+    // ambiguous if a same-named album exists elsewhere in the library.
+    const target = albumRef.uuid || album;
+
+    const added: string[] = [];
+    const alreadyPresent: string[] = [];
+    const notFound: string[] = [];
+    let batches = 0;
+
+    for (let i = 0; i < requested.length; i += ALBUM_BATCH_SIZE) {
+      const chunk = requested.slice(i, i + ALBUM_BATCH_SIZE);
+      let result: AddToAlbumResult;
+      try {
+        result = await this.addToAlbum(target, chunk);
+      } catch (err) {
+        // Report the partial write rather than losing it: the album now holds
+        // whatever earlier batches put there, and the caller needs to know
+        // that before retrying.
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `collect-to-album failed on batch ${batches + 1} of ` +
+            `${Math.ceil(requested.length / ALBUM_BATCH_SIZE)} ` +
+            `(${added.length} photo(s) already added to "${albumRef.name}" by earlier ` +
+            `batches — re-running is safe, adds are idempotent): ${message}`
+        );
+      }
+      batches++;
+      added.push(...result.added);
+      alreadyPresent.push(...result.alreadyPresent);
+      notFound.push(...result.notFound);
+      // Later batches carry the authoritative album projection (counts grow).
+      albumRef = result.album;
+    }
+
+    return {
+      album: albumRef,
+      albumCreated,
+      requestedCount: requested.length,
+      addedCount: added.length,
+      added,
+      alreadyPresent,
+      notFound,
+      batches,
+    };
   }
 
   /**

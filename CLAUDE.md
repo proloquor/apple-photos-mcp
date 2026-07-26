@@ -16,8 +16,8 @@ via thumbnails, find exact-duplicate groups, browse the library's structure
 directory.
 
 **Write tools exist but are gated:** `create-album`, `add-to-album`,
-`remove-from-album`, `set-photo-metadata`, `set-keywords`, `set-photo-date`,
-and `import-photos` only work when the user has set
+`collect-to-album`, `remove-from-album`, `set-photo-metadata`, `set-keywords`,
+`set-photo-date`, and `import-photos` only work when the user has set
 `APPLE_PHOTOS_MCP_ENABLE_WRITES=1` (env or config.json + server restart).
 Until then every write call returns a clear opt-in error — **run `doctor`
 first** when writes matter: its `writes` check reports the gate state. Even
@@ -226,7 +226,7 @@ Rules that keep writes safe and predictable:
 | `health-check` | Verify osxphotos is installed and the library opens (while another operation is running it answers immediately with a liveness summary instead of queueing behind it) |
 | `doctor` | Full setup diagnostic — Python interpreter version, osxphotos install, sidecar mode (persistent vs one-shot), write-tools gate, library readability, and Full Disk Access, each ok/warn/fail with advice (richer than `health-check`) |
 | `library-info` | High-level counts (photos, movies, albums, folders, keywords, persons) |
-| `query` | Find photos by taken/import date, album, keyword, person, ML label, place, GPS radius (`near`), folder, year, size, media type, aesthetic score (`minScore`), OCR text (`detectedText`), or flags → returns UUIDs (`newestFirst` for the N most recent) |
+| `query` | Find photos by taken/import date, album, keyword, person, ML label, semantic `category` (e.g. `"food"`), place, GPS radius (`near`), `nearPhotos` ("taken where these were taken"), folder, year, size, media type, aesthetic score (`minScore`), OCR text (`detectedText`), or flags → returns UUIDs (`newestFirst` for the N most recent) |
 | `get-photo` | Full metadata for one photo by UUID (incl. EXIF camera data, ML `score`/`detectedText`, shared-album social data; `burstPhotos: true` adds burst siblings) |
 | `get-photos` | Full metadata for up to 50 UUIDs in one batched call |
 | `get-selected-photos` | The photos currently selected in the Photos.app window — "act on these"; errors (never launches Photos) when Photos isn't running or nothing is selected |
@@ -235,10 +235,12 @@ Rules that keep writes safe and predictable:
 | `list-albums` | All albums with folder paths and photo counts |
 | `list-folders` | All folders with parent and album/subfolder counts |
 | `list-keywords` | Keywords sorted by usage count |
+| `list-labels` | ML labels with counts — the vocabulary behind `label`/`category`; `contains` searches it, `category` previews what a category resolves to |
 | `list-persons` | Named people sorted by photo count |
 | `export` | Copy photo(s) by UUID to a destination directory |
 | `create-album` | *(write, gated)* Create an album, optionally in a folder path; idempotent |
 | `add-to-album` | *(write, gated)* File photos into an album by UUID; idempotent, per-UUID report |
+| `collect-to-album` | *(write, gated)* File a whole result set (up to 5000) in one call — creates the album if missing, auto-batches past the 100 cap. Prefer over `create-album` + a manual loop |
 | `remove-from-album` | *(write, gated)* Remove photos from an album ONLY (never the library); rebuilds the album — UUID changes |
 | `set-photo-metadata` | *(write, gated)* Set title/description/favorite; echoes before/after for undo |
 | `set-keywords` | *(write, gated)* Add/remove keywords with union semantics — unmentioned keywords preserved |
@@ -274,8 +276,10 @@ Rules that keep writes safe and predictable:
 - "Show me that photo" / "which is better?" → `get-thumbnail` (raise `minSize` to read small text)
 - "Do I have duplicates?" → `find-duplicates`, then `get-thumbnail` to verify visually
 - "Export those" → `export` with the UUIDs and a `dest`
-- "What albums / keywords / people are there?" → `list-albums` / `list-keywords` / `list-persons`
-- "File these into an album" → *(writes gated)* `create-album` then `add-to-album` with the UUIDs
+- "What albums / keywords / people / labels are there?" → `list-albums` / `list-keywords` / `list-persons` / `list-labels`
+- "File these into an album" → *(writes gated)* `collect-to-album` (creates + batches in one call; `create-album` + `add-to-album` only when you need the steps apart)
+- "Photos of food / my dog / receipts" (a KIND of photo) → `query` with `category` — check `list-labels category=[...]` first if unsure what it will match
+- "…and anything taken at the same place" → `query` with `nearPhotos: [those UUIDs]` (default radius 150 m; raise `nearPhotosRadiusKm` for a wider area)
 - "Tag / caption / favorite these" → *(writes gated)* `set-keywords` (union merge) / `set-photo-metadata`
 - "These photos" (selected in Photos.app) → `get-selected-photos` → feed the UUIDs onward
 - "The dates on these are wrong" → *(writes gated)* `set-photo-date` — dry run first, then `dryRun: false`

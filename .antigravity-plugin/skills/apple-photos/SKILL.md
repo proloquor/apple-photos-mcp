@@ -1,18 +1,18 @@
 ---
 name: apple-photos
-description: Use this skill when the user wants to query, view, organize, or export photos from their macOS Apple Photos library — searching by date/import-date/album/keyword/person/label/place/GPS-radius/media-type/aesthetic-score/OCR-text, viewing photos inline as thumbnails, acting on the live Photos.app selection, finding exact duplicates, browsing albums and folders, fetching metadata (location, dimensions, EXIF, ML score, detected text, shared-album comments/likes, burst siblings, type flags), exporting originals/edited versions to a directory, or (when the opt-in write gate is enabled) creating albums, filing photos into albums, setting titles/descriptions/keywords/favorites, fixing photo dates, and importing files. Backed by osxphotos.
+description: Use this skill when the user wants to query, view, organize, or export photos from their macOS Apple Photos library — searching by date/import-date/album/keyword/person/label/semantic-category (e.g. "photos of food")/place/GPS-radius/location-of-other-photos/media-type/aesthetic-score/OCR-text, viewing photos inline as thumbnails, acting on the live Photos.app selection, finding exact duplicates, browsing albums and folders, fetching metadata (location, dimensions, EXIF, ML score, detected text, shared-album comments/likes, burst siblings, type flags), exporting originals/edited versions to a directory, or (when the opt-in write gate is enabled) creating albums, filing photos or whole result sets into albums, setting titles/descriptions/keywords/favorites, fixing photo dates, and importing files. Backed by osxphotos.
 ---
 
 # Apple Photos Skill
 
 This skill enables you to query, organize, and export photos from the macOS Apple Photos library using natural language. It is backed by the [osxphotos](https://github.com/RhetTbull/osxphotos) Python library and operates **read-only by default** — no modifications are made to the library itself, but exports write files to disk.
 
-**Write tools exist but are gated:** `create-album`, `add-to-album`, `remove-from-album`, `set-photo-metadata`, `set-keywords`, `set-photo-date`, and `import-photos` only work when the user has set `APPLE_PHOTOS_MCP_ENABLE_WRITES=1` (in the server env or in `~/Library/Application Support/apple-photos-mcp/config.json`, then restarted the server). **Check `doctor` first** when a task needs writes — its `writes` check reports the gate state; a gated call returns the opt-in recipe to relay to the user. Even with writes enabled, **no tool can delete photos** (quarantine into an album; the user deletes in Photos.app).
+**Write tools exist but are gated:** `create-album`, `add-to-album`, `collect-to-album`, `remove-from-album`, `set-photo-metadata`, `set-keywords`, `set-photo-date`, and `import-photos` only work when the user has set `APPLE_PHOTOS_MCP_ENABLE_WRITES=1` (in the server env or in `~/Library/Application Support/apple-photos-mcp/config.json`, then restarted the server). **Check `doctor` first** when a task needs writes — its `writes` check reports the gate state; a gated call returns the opt-in recipe to relay to the user. Even with writes enabled, **no tool can delete photos** (quarantine into an album; the user deletes in Photos.app).
 
 ## When to Use This Skill
 
 Use this skill when the user:
-- Wants to find photos by date, import date ("what did I import this week?"), album, keyword, person, ML label, place, GPS radius ("near the cabin"), year, file size, media type (screenshots, selfies, panoramas, bursts, …), aesthetic score ("the good ones"), OCR-detected text ("photos of receipts"), or favorite/hidden flags
+- Wants to find photos by date, import date ("what did I import this week?"), album, keyword, person, ML label, **kind of subject** ("photos of food", "pictures of my dog" — use `category`), place, GPS radius ("near the cabin"), **the location of other photos** ("anything taken at the same spot" — use `nearPhotos`), year, file size, media type (screenshots, selfies, panoramas, bursts, …), aesthetic score ("the good ones"), OCR-detected text ("photos of receipts"), or favorite/hidden flags
 - Wants to SEE a photo ("show me…", "which one is better?") — get-thumbnail returns viewable images inline
 - Asks about duplicate photos in their library
 - Asks for stats about their library (counts of photos, albums, etc.)
@@ -32,7 +32,7 @@ Use this skill when the user:
 | `health-check` | Verify osxphotos is installed and the library can be opened |
 | `doctor` | Full diagnostic — six checks: Python interpreter version, osxphotos install, sidecar mode (persistent vs one-shot), write-tools gate, library readability, and Full Disk Access (ok/warn/fail with advice) |
 | `library-info` | High-level stats: counts of photos, movies, albums, folders, keywords, persons |
-| `query` | Search the library with combinable filters (dates, import dates, albums, keywords, persons, labels, places, GPS radius `near`, years, sizes, media types, aesthetic `minScore`, OCR `detectedText`); `newestFirst` for the N most recent; returns photo summaries with UUIDs |
+| `query` | Search the library with combinable filters (dates, import dates, albums, keywords, persons, labels, **semantic `category`**, places, GPS radius `near`, **`nearPhotos` = "taken where these were taken"**, years, sizes, media types, aesthetic `minScore`, OCR `detectedText`); `newestFirst` for the N most recent; returns photo summaries with UUIDs |
 | `get-photo` | Full metadata for one photo by UUID (location, dimensions, EXIF camera data, ML score/detected text, shared-album social data, type flags; `burstPhotos=true` adds burst siblings) |
 | `get-photos` | Full metadata for up to 50 UUIDs in ONE batched call |
 | `get-selected-photos` | The photos currently selected in the Photos.app window ("act on these") — errors, never launches Photos, when it isn't running or nothing is selected |
@@ -41,10 +41,12 @@ Use this skill when the user:
 | `list-albums` | All albums with their folder paths and photo counts |
 | `list-folders` | All folders with parent and album/subfolder counts |
 | `list-keywords` | Keywords sorted by usage count (with optional top-N limit) |
+| `list-labels` | ML labels object detection assigned, with counts — the vocabulary behind `label`/`category`; `contains` to search it, `category` to preview what a category resolves to |
 | `list-persons` | People detected by face recognition, sorted by photo count |
 | `export` | Export one or more photos by UUID to a destination directory |
 | `create-album` | *(write, gated)* Create an album, optionally nested in a folder path; idempotent (existing album returned, not duplicated) |
 | `add-to-album` | *(write, gated)* File photos into an album by UUID (1–100); idempotent, reports added/alreadyPresent/notFound |
+| `collect-to-album` | *(write, gated)* File a whole result set (1–5000 UUIDs) in ONE call — creates the album if missing (optionally in a folder) and auto-batches past the 100 cap. **Prefer this over create-album + a manual add-to-album loop** |
 | `remove-from-album` | *(write, gated)* Remove photos from an album ONLY — never from the library; rebuilds the album (its UUID changes) |
 | `set-photo-metadata` | *(write, gated)* Set title/description/favorite; echoes before/after values for undo |
 | `set-keywords` | *(write, gated)* Add/remove keywords with union semantics — keywords you don't mention are preserved |
@@ -137,6 +139,25 @@ User: "File this week's imports into a Trailcam album and tag them"
 → create-album name="Trailcam"          (idempotent)
 → add-to-album album="Trailcam" uuid=[...]
 → set-keywords per photo add=["trailcam"]   (merges — existing keywords kept)
+
+User: "Find photos of food from my Chicago trip this month, plus anything
+       taken at the same places, and album them"
+→ doctor (writes check = ENABLED?)
+→ list-labels category=["food"]        (preview what "food" matches HERE)
+→ query category=["food"] place=["Chicago"] fromDate="2026-07-01"
+                                       → the food UUIDs
+→ query nearPhotos=[those UUIDs] fromDate="2026-07-01"
+                                       → those venues' photos too (150 m default;
+                                         raise nearPhotosRadiusKm for a wider area)
+→ collect-to-album album="Chicago Food — July 2026" folder="Trips/2026" uuid=[all]
+
+  Two queries, deliberately: the first narrows by SUBJECT, the second re-queries
+  by PLACE using the first result as the location seed — that is what picks up
+  the non-food photos at the same venues.
+
+  Both responses carry categoryResolution / nearPhotos explaining what the
+  filters resolved to. Read them before telling the user "you have no such
+  photos" — a category that matched no label returns zero results by design.
 
 User: "Delete the duplicate copies"
 → You CANNOT delete. Album-quarantine pattern instead:

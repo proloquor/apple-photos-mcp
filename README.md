@@ -135,7 +135,10 @@ Auto-setup needs Python 3, `pip`, and network access. If any are missing — or 
 | Feature | Description |
 |---------|-------------|
 | **Library Stats** | Total counts of photos, movies, albums, folders, keywords, persons |
-| **Query** | Search by taken-date or import-date range (`addedInLast: "7d"` for "recently imported"), album, keyword, person, ML label, place name, GPS radius (`near`), folder, year, file size, media type (screenshot, screen recording, selfie, panorama, live, portrait, time-lapse, slow-mo, burst), aesthetic score (`minScore`), OCR-detected text (`detectedText`), favorite/hidden flags, or title/description substring — with `newestFirst` ordering |
+| **Query** | Search by taken-date or import-date range (`addedInLast: "7d"` for "recently imported"), album, keyword, person, ML label, **semantic category** (`category`), place name, GPS radius (`near`), **location of other photos** (`nearPhotos`), folder, year, file size, media type (screenshot, screen recording, selfie, panorama, live, portrait, time-lapse, slow-mo, burst), aesthetic score (`minScore`), OCR-detected text (`detectedText`), favorite/hidden flags, or title/description substring — with `newestFirst` ordering |
+| **Categories** | `category: ["food"]` finds photos of a *kind* without knowing Photos' label vocabulary — curated seeds plus substring matching, resolved against the labels the library really has, with a report of exactly what matched. See [Categories](#categories) |
+| **Location Matching** | `nearPhotos: [uuid, …]` finds photos taken **where those photos were taken** — their coordinates are clustered into places and results must fall within a tunable radius. See [Location matching](#location-matching) |
+| **List Labels** | `list-labels` lists the ML labels object detection assigned, with counts — the vocabulary behind `label` and `category` |
 | **Photo Details** | Full metadata for one photo: dimensions, location, place, EXIF camera data (make/model, lens, ISO, aperture, shutter speed, focal length), Photos' ML intelligence (aesthetic `score`, OCR `detectedText`), shared-album social data (owner, comments, likes), optional burst-sibling expansion, and type flags (HDR, live, portrait, panorama, raw, edited, etc.) |
 | **Batch Details** | `get-photos` fetches full metadata for up to 50 UUIDs in one call |
 | **Selection Bridge** | `get-selected-photos` returns the photos currently selected in the Photos.app window — "act on *these* photos" |
@@ -163,13 +166,14 @@ Auto-setup needs Python 3, `pip`, and network access. If any are missing — or 
 |---------|-------------|
 | **Create Album** | `create-album` creates an album (optionally nested in a folder path); idempotent — an existing album of that name is returned instead of duplicated |
 | **Add to Album** | `add-to-album` files photos (by UUID) into an album; idempotent, reports added / already-present / not-found per UUID |
+| **Collect to Album** | `collect-to-album` files a whole result set in one call — creates the album if missing and auto-batches past the 100-per-call cap; the normal way to finish a "find X and album it" request |
 | **Remove from Album** | `remove-from-album` takes photos out of an album — never out of the library (see [the caveats](#write-tools-opt-in)) |
 | **Set Metadata** | `set-photo-metadata` sets title / description / favorite, echoing before/after values so changes can be reverted |
 | **Set Keywords** | `set-keywords` adds/removes keywords with **union semantics** — existing keywords you don't mention are always preserved |
 | **Set Date** | `set-photo-date` fixes a photo's date/time (absolute or shifted by seconds) — **dry run by default**, with before/after echoed for reverts; Photos-library date only, EXIF untouched |
 | **Import** | `import-photos` brings files into the library (optionally into an existing album) — add-only, with source paths validated against the same allowlist as export |
 
-All seven are **disabled unless `APPLE_PHOTOS_MCP_ENABLE_WRITES=1`** — see [Write tools (opt-in)](#write-tools-opt-in). None of them can delete a photo.
+All eight are **disabled unless `APPLE_PHOTOS_MCP_ENABLE_WRITES=1`** — see [Write tools (opt-in)](#write-tools-opt-in). None of them can delete a photo.
 
 ### Diagnostics
 
@@ -191,7 +195,7 @@ package common workflows: `find-photos`, `export-photos`, `photo-summary`.
 
 ## Write tools (opt-in)
 
-**The server is read-only by default — nothing changes for existing users.** Version 2.0.0 added five tools that can modify the Photos library (`create-album`, `add-to-album`, `remove-from-album`, `set-photo-metadata`, `set-keywords`), and 2.1.0 adds two more (`set-photo-date`, `import-photos`) behind the same gate. Every one of them is refused with a clear error until you opt in:
+**The server is read-only by default — nothing changes for existing users.** Version 2.0.0 added five tools that can modify the Photos library (`create-album`, `add-to-album`, `remove-from-album`, `set-photo-metadata`, `set-keywords`), 2.1.0 adds two more (`set-photo-date`, `import-photos`), and this fork adds `collect-to-album` — all behind the same gate. Every one of them is refused with a clear error until you opt in:
 
 **Enable via environment variable** (e.g. in your MCP server config's `env` block, where the host honors it):
 
@@ -288,10 +292,13 @@ For the full filter syntax — accepted date forms, AND/OR combination semantics
 | `addedBefore` | string | No | ISO 8601 upper bound on import date; a bare date includes that whole day |
 | `addedInLast` | string | No | Imported within a trailing window — `"<number><unit>"`, unit `s`/`m`/`h`/`d`/`w` (e.g. `"7d"`, `"24h"`) |
 | `label` | string[] | No | ML classification label(s) Photos computed (the `labels` field of `get-photo`, e.g. `Dog`, `Beach`); ANY-match, exact whole-string (max 100) |
+| `category` | string[] | No | Semantic category word(s) expanded to ML labels — ask for a *kind* of photo without knowing Photos' vocabulary (`"food"` → `Food`, `Pizza`, `Dessert`, `Restaurant`, `Seafood`, …). ANY-match, unioned with `label` (max 20). See [Categories](#categories) |
 | `folder` | string[] | No | Folder name(s)/path(s) — photos in albums inside the folder; ANY-match (max 100) |
 | `place` | string[] | No | Place-name substring(s) from reverse geocoding (city, region, landmark). **Multiple values are ANDed**, not ORed (max 100) |
 | `hasLocation` | boolean | No | `true` = only photos WITH GPS coordinates; `false` = only photos WITHOUT; omit for no filter |
 | `near` | string | No | GPS-radius filter: `"lat,lon,radiusKm"` (e.g. `"46.5,-87.4,5"`) — only photos within the great-circle radius of the point. Composes (AND) with every other filter; photos without GPS data never match |
+| `nearPhotos` | string[] | No | **Photos taken where *these* photos were taken.** Source UUIDs (max 500) whose GPS coordinates are clustered into places; every result must fall within `nearPhotosRadiusKm` of a cluster. The sources define the *places*, the other filters constrain the *results*. See [Location matching](#location-matching) |
+| `nearPhotosRadiusKm` | number | No | Radius around each `nearPhotos` cluster in km (default `0.15` — about one venue or block). ~`1` for a neighbourhood, ~`5` for a small town. Requires `nearPhotos` |
 | `year` | number[] | No | Taken in calendar year(s); ANY-match (max 100) |
 | `minSize` | number | No | Original file size at least this many bytes |
 | `maxSize` | number | No | Original file size at most this many bytes |
@@ -353,6 +360,33 @@ Exceeding a cap rejects the call at the input schema, before the library is open
 ```
 
 **Returns:** `count` (the **total** number of matches), `returned` (the number of summaries in this response — capped at `limit`, default 500), and photo summaries (UUID, filename, date, dimensions, favorite/hidden flags, albums, keywords, persons).
+
+When `category` or `nearPhotos` was used, the response also carries a resolution report — `categoryResolution` and `nearPhotos` respectively — saying exactly which labels and which coordinates the filter became. Read it before concluding a thin result means "no such photos": it distinguishes *"that category matched no label in this library"* from *"the category is right, you just don't have those photos"*.
+
+---
+
+### Categories
+
+`label` filters on Photos' object-detection vocabulary, which is ~1000 **fine-grained** labels (`Pizza`, `Cappuccino`, `Dessert`) with no notion of a parent category — and the match is exact whole-string. So the useful words for asking "show me my food photos" are precisely the ones that are *not* labels.
+
+`category` closes that gap. Each category resolves against **the library's real vocabulary** in two passes, unioned:
+
+1. **Curated seeds** — a maintained list per category, intersected with the labels this library actually has (so seeds that don't exist here are dropped, never sent).
+2. **Substring** — any label containing the category word as a whole word. This is what makes uncurated categories work (`"sushi"` → `Sushi`) and what picks up vocabulary the seed list predates (`"food"` also finds `Fast Food` and `Seafood`).
+
+Curated categories: `food`, `drinks`, `pets`, `animals`, `nature`, `plants`, `beach`, `mountains`, `water`, `sky`, `city`, `architecture`, `vehicles`, `documents`, `people`, `kids`, `events`, `holidays`, `sports`, `art`, `music`, `travel`, `shopping`, `work`, `night`, `winter`.
+
+Any other word still works via the substring pass. Use [`list-labels`](#list-labels) with `category` to preview exactly what a category will match before you run the query.
+
+**If a category matches nothing**, the query returns **zero** results with the reason in `categoryResolution` — it deliberately does *not* silently drop the filter and hand back the whole library.
+
+### Location matching
+
+`near` needs a coordinate you already know. `nearPhotos` takes **photos** instead: pass source UUIDs, and their GPS coordinates are grouped into places by single-linkage clustering at `nearPhotosRadiusKm`, then every result must fall within that radius of a cluster.
+
+This is the direct answer to *"…and anything else taken at the same place."* The clustering is single-linkage because a trip produces tight knots of coordinates (one per venue) with big gaps between them: two points join when they're within the radius of each other, which absorbs a venue's worth of GPS jitter without ever bridging two venues further apart than the radius you asked for. Centroids are averaged as unit vectors rather than as degrees, so a cluster straddling the antimeridian doesn't collapse to the wrong side of the planet.
+
+The sources define the **places**; every other filter constrains the **results**. Photos without GPS never match, and a source without GPS defines no place (it's reported in `withoutLocation`). If *no* source has GPS, the query returns zero results with that reason rather than dropping the filter.
 
 ---
 
@@ -498,6 +532,30 @@ List people detected by Photos face recognition, sorted by photo count.
 
 ---
 
+#### `list-labels`
+
+List the **ML classification labels** Photos' object detection assigned in this library, with photo counts — the vocabulary behind `query`'s `label` and `category` filters. Labels are machine-assigned rather than user-authored, so this is the only way to discover what actually exists before filtering on it.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `limit` | number | No | Cap to top-N labels |
+| `contains` | string | No | Only labels containing this substring (case- and punctuation-insensitive) |
+| `category` | string[] | No | Only the labels these category word(s) resolve to — preview what `query`'s `category` filter will match before running it (max 20) |
+| `library` | string | No | Path to a non-default `.photoslibrary` |
+
+**Example - what will "food" actually match here?**
+```json
+{
+  "category": ["food"]
+}
+```
+
+**Returns:** `count`, `returned`, and `labels` (label + photo count, most-used first). An unfiltered listing also returns `knownCategories` (the curated category words); a category-filtered listing returns `categoryResolution`.
+
+A library Photos never ran analysis on — or an older library version without the labels table — has an **empty vocabulary**. That's a real result, not an error, and it means `label`/`category` filters can't match anything.
+
+---
+
 ### Export
 
 #### `export`
@@ -546,7 +604,7 @@ Export one or more photos by UUID to a destination directory.
 
 ### Write (opt-in — see [Write tools](#write-tools-opt-in))
 
-All five tools below require `APPLE_PHOTOS_MCP_ENABLE_WRITES=1` and return a clear opt-in error otherwise. They drive Photos.app via AppleScript (macOS Automation permission; Photos is launched if needed), always target the library currently open in Photos.app (no `library` parameter), and can never delete photos.
+All eight tools below require `APPLE_PHOTOS_MCP_ENABLE_WRITES=1` and return a clear opt-in error otherwise. They drive Photos.app via AppleScript (macOS Automation permission; Photos is launched if needed), always target the library currently open in Photos.app (no `library` parameter), and can never delete photos.
 
 #### `create-album`
 
@@ -569,6 +627,32 @@ Add photos (by UUID) to an album (by name or UUID). Idempotent — Photos albums
 | `uuid` | string[] | Yes | Photo UUID(s) to add (1–100) |
 
 **Returns:** `album {uuid, name, path}`, `addedCount`, `added`, `alreadyPresent` (members already in the album), and `notFound` (UUIDs that don't exist in the library). Fails only when the album doesn't exist or *no* requested photo exists.
+
+#### `collect-to-album`
+
+File a whole result set into an album in **one call**: creates the album if it doesn't exist (idempotent, optionally nested in a folder), then adds every UUID, splitting automatically into 100-photo batches. This is the normal way to finish a "find X and put it in an album" request — reach for it instead of orchestrating `create-album` plus a hand-rolled chunking loop over `add-to-album`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `album` | string | Yes | Album name (or UUID of an existing album) to collect into (≤ 255 chars) |
+| `uuid` | string[] | Yes | Photo UUID(s) to file (1–5000; duplicates removed automatically) |
+| `folder` | string | No | Folder path to nest a **newly created** album under, `/`-separated (e.g. `"Trips/2026"`); created as needed. Ignored when the album already exists |
+| `createIfMissing` | boolean | No | Default `true`. Pass `false` to require an existing album and fail otherwise — guards against a typo silently creating a second album |
+
+**Example:**
+```json
+{
+  "album": "Chicago Food — July 2026",
+  "folder": "Trips/2026",
+  "uuid": ["33AC0410-...", "EEFCEF1D-...", "1EB2B765-..."]
+}
+```
+
+**Returns:** `album {uuid, name, path}`, `albumCreated` (`false` when an existing album was reused), `requestedCount` (after deduping), `addedCount`, `added`, `alreadyPresent`, `notFound`, and `batches` (how many `add-to-album` calls it took).
+
+**Idempotent end to end** — re-running with the same UUIDs adds nothing and reports them as `alreadyPresent`. Once the album exists it targets it by **UUID**, not by name, so a same-named album elsewhere in the library can't be hit by mistake.
+
+**Partial failures are reported, not swallowed:** if a batch fails partway through a large set, the error names the batch and says how many photos earlier batches already added — the album is left holding those, and re-running is safe.
 
 #### `remove-from-album`
 
@@ -726,6 +810,40 @@ AI: [calls set-keywords per photo, add=["trailcam"]]
     "Filed 34 photos and tagged them 'trailcam' — existing keywords untouched
      (set-keywords merges, never replaces)."
 ```
+
+### Curating by Category and Place (the full pattern)
+
+The end-to-end shape of "find a kind of photo, then everything from the same places, then album it":
+
+```
+User: "Find photos of food from my Chicago trip this month, plus anything taken
+       at the same places, and put them in an album"
+
+AI: [calls list-labels category=["food"]]
+    → previews what "food" resolves to here: Food(120), Pizza(40), Restaurant(30),
+      Dessert(25), Seafood(12), Cappuccino(5) …
+
+AI: [calls query category=["food"] place=["Chicago"] fromDate="2026-07-01"]
+    → 23 food photos. categoryResolution echoes the labels it matched.
+
+AI: [calls query nearPhotos=[those 23 UUIDs] fromDate="2026-07-01"]
+    → 61 photos across 6 clustered locations (150 m default radius),
+      reported in the nearPhotos field — the food shots plus everything else
+      taken at those same venues.
+
+AI: [calls collect-to-album album="Chicago Food — July 2026"
+                           folder="Trips/2026" uuid=[all 61]]
+    "Created Trips/2026/Chicago Food — July 2026 and filed 61 photos
+     (1 batch). 6 locations matched; 2 of the food photos had no GPS, so
+     they defined no place."
+```
+
+Notes on the pattern:
+
+- The **first** query narrows by subject; the **second** re-queries by *place* using the first result as the location seed, so it deliberately picks up non-food photos at those venues.
+- Widen `nearPhotosRadiusKm` from the `0.15` default toward `1` if the venues are large or GPS is coarse; narrow it if two nearby restaurants are bleeding together.
+- Both queries return their resolution reports — check them first if a count looks wrong, before assuming the library lacks the photos.
+- `collect-to-album` handles any result size; there's no need to chunk by hand.
 
 ### Fixing Wrong Dates (write tools — dry-run first)
 

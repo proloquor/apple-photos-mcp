@@ -190,12 +190,73 @@ export interface PersonCount {
   count: number;
 }
 
+/** One ML classification label from Photos' object detection, with its usage. */
+export interface LabelCount {
+  label: string;
+  count: number;
+}
+
+export interface ListLabelsResult {
+  count: number;
+  returned: number;
+  labels: LabelCount[];
+  /** Present on an unfiltered listing: the curated category names. */
+  knownCategories?: string[];
+  /** Present when the listing was narrowed by category. */
+  categoryResolution?: CategoryResolution;
+}
+
+/** What one semantic category expanded to in this library's vocabulary. */
+export interface CategoryMatch {
+  category: string;
+  /** true when the category has a curated seed list (vs. substring-only). */
+  curated: boolean;
+  labels: string[];
+  labelCount: number;
+}
+
+/** Explains how `category` filters became ML labels — surfaced on query results. */
+export interface CategoryResolution {
+  categories: CategoryMatch[];
+  resolvedLabels: string[];
+  /** Categories that matched no label at all in this library. */
+  unmatchedCategories: string[];
+  /** Size of the library's whole label vocabulary, for context. */
+  vocabularySize: number;
+}
+
+/** A group of source-photo coordinates treated as one place. */
+export interface LocationCluster {
+  latitude: number;
+  longitude: number;
+  /** How many source photos fell into this cluster. */
+  sourceCount: number;
+  /** Furthest source photo from the centroid, in km. */
+  spreadKm: number;
+}
+
+/** Explains how `nearPhotos` became a set of places — surfaced on query results. */
+export interface NearPhotosResolution {
+  requested: number;
+  resolved: number;
+  withLocation: number;
+  notFound: string[];
+  /** Source UUIDs that exist but carry no GPS data (they define no place). */
+  withoutLocation: string[];
+  radiusKm: number;
+  clusters: LocationCluster[];
+}
+
 export interface QueryResult {
   /** Total number of photos matching the query (before the limit is applied). */
   count: number;
   /** Number of photo summaries actually returned (post-limit page size). */
   returned: number;
   photos: PhotoSummary[];
+  /** Present only when `category` was used. */
+  categoryResolution?: CategoryResolution;
+  /** Present only when `nearPhotos` was used. */
+  nearPhotos?: NearPhotosResolution;
 }
 
 export interface ExportResult {
@@ -226,6 +287,11 @@ export interface QueryFilters {
   addedBefore?: string;
   addedInLast?: string;
   label?: string[];
+  /**
+   * Semantic category words (e.g. "food") expanded to ML labels against the
+   * library's real vocabulary. Unioned with any explicit `label` values.
+   */
+  category?: string[];
   folder?: string[];
   place?: string[];
   /** true = only photos WITH GPS data; false = only photos WITHOUT. */
@@ -248,6 +314,14 @@ export interface QueryFilters {
   newestFirst?: boolean;
   /** GPS-radius post-filter: "lat,lon,radiusKm". */
   near?: string;
+  /**
+   * Source photo UUIDs whose locations define where to search. Their
+   * coordinates are clustered and results must fall within
+   * nearPhotosRadiusKm of a cluster. Composes (AND) with every other filter.
+   */
+  nearPhotos?: string[];
+  /** Radius around each nearPhotos cluster, in km (default 0.15). */
+  nearPhotosRadiusKm?: number;
   /** Minimum Photos aesthetic score 0..1 (post-filter). */
   minScore?: number;
   /** Case-insensitive substring over Photos' OCR-indexed text (post-filter). */
@@ -289,6 +363,26 @@ export interface AddToAlbumResult {
   alreadyPresent: string[];
   /** Requested UUIDs that don't exist in the library. */
   notFound: string[];
+}
+
+/**
+ * Result of collect-to-album: one create (or reuse) plus however many
+ * add-to-album batches the UUID count required.
+ */
+export interface CollectToAlbumResult {
+  album: WriteAlbumRef;
+  /** false when the album already existed and was reused. */
+  albumCreated: boolean;
+  /** Distinct UUIDs after deduping the caller's list. */
+  requestedCount: number;
+  addedCount: number;
+  added: string[];
+  /** Already members before this call (adding is idempotent). */
+  alreadyPresent: string[];
+  /** Requested UUIDs that don't exist in the library. */
+  notFound: string[];
+  /** How many add-to-album calls the batch was split across. */
+  batches: number;
 }
 
 export interface RemoveFromAlbumResult {

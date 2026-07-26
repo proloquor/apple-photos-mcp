@@ -22262,13 +22262,15 @@ var CACHEABLE_COMMANDS = /* @__PURE__ */ new Set([
   "list-albums",
   "list-folders",
   "list-keywords",
-  "list-persons"
+  "list-persons",
+  "list-labels"
 ]);
 var MAX_CACHE_ENTRIES = 8;
 var WRITE_TIMEOUT_MS = 5 * 60 * 1e3;
 var ALBUM_REBUILD_TIMEOUT_MS = 10 * 60 * 1e3;
 var IMPORT_TIMEOUT_MS = 10 * 60 * 1e3;
 var SELECTION_TIMEOUT_MS = 2 * 60 * 1e3;
+var ALBUM_BATCH_SIZE = 100;
 function validateNear(near) {
   const parts = near.split(",").map((s) => s.trim());
   const nums = parts.map(Number);
@@ -22408,6 +22410,8 @@ var PhotosManager = class {
       ["keyword", "--keyword"],
       ["person", "--person"],
       ["label", "--label"],
+      ["category", "--category"],
+      ["nearPhotos", "--near-photos"],
       ["folder", "--folder"],
       ["place", "--place"],
       ["year", "--year"]
@@ -22449,6 +22453,12 @@ var PhotosManager = class {
     if (filters.slowMo) args.push("--slow-mo");
     if (filters.newestFirst) args.push("--newest-first");
     if (filters.near !== void 0) args.push(flagArg("--near", validateNear(filters.near)));
+    if (filters.nearPhotosRadiusKm !== void 0) {
+      if (!filters.nearPhotos?.length) {
+        throw new Error("nearPhotosRadiusKm requires nearPhotos to be set");
+      }
+      args.push(flagArg("--near-photos-radius", filters.nearPhotosRadiusKm));
+    }
     if (filters.minScore !== void 0) args.push(flagArg("--min-score", filters.minScore));
     if (filters.detectedText !== void 0) {
       args.push(flagArg("--detected-text", filters.detectedText));
@@ -22522,6 +22532,21 @@ var PhotosManager = class {
     if (limit !== void 0) args.push(flagArg("--limit", limit));
     return this.run("list-persons", args, void 0, library);
   }
+  /**
+   * The library's ML label vocabulary (Photos' object detection), optionally
+   * narrowed by substring or by the labels a category resolves to. The
+   * discovery step that makes `label` / `category` filters usable — labels
+   * are machine-assigned, so there's no other way to learn what exists.
+   */
+  async listLabels(opts = {}, library) {
+    const args = this.libraryArgs(library);
+    if (opts.limit !== void 0) args.push(flagArg("--limit", opts.limit));
+    if (opts.contains !== void 0) args.push(flagArg("--contains", opts.contains));
+    for (const category of opts.category ?? []) {
+      args.push(flagArg("--category", category));
+    }
+    return this.run("list-labels", args, void 0, library);
+  }
   // ---------------------------------------------------------------------------
   // Write tools (opt-in, gated behind APPLE_PHOTOS_MCP_ENABLE_WRITES)
   // ---------------------------------------------------------------------------
@@ -22565,6 +22590,66 @@ var PhotosManager = class {
       args.push(flagArg("--uuid", uuid2));
     }
     return this.runWrite("add-to-album", args, WRITE_TIMEOUT_MS);
+  }
+  /**
+   * File a whole result set into an album in one call: create the album if it
+   * doesn't exist, then add every UUID, splitting across as many add-to-album
+   * batches as the per-call cap requires.
+   *
+   * Curating an album is the natural end of a query, and query results are
+   * routinely larger than one add-to-album batch. Left to the caller, that
+   * means hand-rolled chunking where a mid-sequence failure leaves a
+   * half-filled album and no record of how far it got — so the batching lives
+   * here, and a partial failure reports exactly what was written first.
+   */
+  async collectToAlbum(album, uuids, opts = {}) {
+    assertWritesEnabled();
+    const requested = [...new Set(uuids)];
+    if (requested.length === 0) {
+      throw new Error("At least one UUID is required");
+    }
+    const createIfMissing = opts.createIfMissing ?? true;
+    let albumRef;
+    let albumCreated = false;
+    if (createIfMissing) {
+      const created = await this.createAlbum(album, opts.folder);
+      albumRef = created.album;
+      albumCreated = created.created;
+    } else {
+      albumRef = { uuid: "", name: album, path: album };
+    }
+    const target = albumRef.uuid || album;
+    const added = [];
+    const alreadyPresent = [];
+    const notFound = [];
+    let batches = 0;
+    for (let i = 0; i < requested.length; i += ALBUM_BATCH_SIZE) {
+      const chunk = requested.slice(i, i + ALBUM_BATCH_SIZE);
+      let result;
+      try {
+        result = await this.addToAlbum(target, chunk);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `collect-to-album failed on batch ${batches + 1} of ${Math.ceil(requested.length / ALBUM_BATCH_SIZE)} (${added.length} photo(s) already added to "${albumRef.name}" by earlier batches \u2014 re-running is safe, adds are idempotent): ${message}`
+        );
+      }
+      batches++;
+      added.push(...result.added);
+      alreadyPresent.push(...result.alreadyPresent);
+      notFound.push(...result.notFound);
+      albumRef = result.album;
+    }
+    return {
+      album: albumRef,
+      albumCreated,
+      requestedCount: requested.length,
+      addedCount: added.length,
+      added,
+      alreadyPresent,
+      notFound,
+      batches
+    };
   }
   /**
    * Remove photos (by UUID) from an album — never from the library. The album
@@ -23082,7 +23167,7 @@ Persons:   ${info.personCount}`,
 server.registerTool(
   "query",
   {
-    description: "Use when: you need to find photos matching one or more filters \u2014 album, keyword, person, ML label, place, GPS radius (near), folder, taken-date or import-date range (addedAfter/addedInLast for 'recently imported'), year, file size, media type (screenshot, screen recording, selfie, panorama, live, portrait, time-lapse, slow-mo, burst, video), aesthetic score (minScore), OCR-detected text (detectedText), favorite/hidden flags, or title/description substrings \u2014 and get back a list of matches. This is the primary search/discovery tool; start here when you don't already have a UUID. Hidden photos are excluded unless hidden=true. Pass newestFirst=true with a limit to get the N most recent matches.\nReturns: count (the TOTAL number of matches), returned (the number of summaries in this response \u2014 capped at limit, default 500), and photo summaries (UUID, filename, date, dimensions, favorite/hidden/movie flags) \u2014 feed a UUID into get-photo/get-photos for full metadata, get-thumbnail to see it, or export to copy files.\nDo not use when: you already have UUIDs and want full metadata \u2014 use get-photo / get-photos; you want to see an image \u2014 use get-thumbnail; or you just want the catalog of album/keyword/person names \u2014 use list-albums / list-keywords / list-persons.",
+    description: "Use when: you need to find photos matching one or more filters \u2014 semantic category (category, e.g. 'food' \u2014 no need to know Photos' label vocabulary), album, keyword, person, ML label, place, GPS radius (near), location-of-other-photos (nearPhotos, e.g. 'taken where these were taken'), folder, taken-date or import-date range (addedAfter/addedInLast for 'recently imported'), year, file size, media type (screenshot, screen recording, selfie, panorama, live, portrait, time-lapse, slow-mo, burst, video), aesthetic score (minScore), OCR-detected text (detectedText), favorite/hidden flags, or title/description substrings \u2014 and get back a list of matches. This is the primary search/discovery tool; start here when you don't already have a UUID. Hidden photos are excluded unless hidden=true. Pass newestFirst=true with a limit to get the N most recent matches.\nReturns: count (the TOTAL number of matches), returned (the number of summaries in this response \u2014 capped at limit, default 500), and photo summaries (UUID, filename, date, dimensions, favorite/hidden/movie flags) \u2014 feed a UUID into get-photo/get-photos for full metadata, get-thumbnail to see it, export to copy files, or collect-to-album to file the whole set into an album. When category or nearPhotos was used, the response also carries categoryResolution / nearPhotos explaining exactly which labels and locations were derived \u2014 read it before concluding a thin result means 'no such photos'.\nDo not use when: you already have UUIDs and want full metadata \u2014 use get-photo / get-photos; you want to see an image \u2014 use get-thumbnail; or you just want the catalog of album/keyword/person/label names \u2014 use list-albums / list-keywords / list-persons / list-labels.",
     inputSchema: {
       ...libraryArg,
       uuid: external_exports.array(external_exports.string().max(256)).max(1e3).optional().describe("Specific UUIDs to fetch"),
@@ -23116,6 +23201,9 @@ server.registerTool(
       label: external_exports.array(external_exports.string().max(1024)).max(100).optional().describe(
         "ML classification label(s) from Photos object detection (the labels field of get-photo, e.g. Dog, Beach, Text); ANY-match, exact whole-string"
       ),
+      category: external_exports.array(external_exports.string().min(1).max(128)).max(20).optional().describe(
+        "Semantic category word(s) expanded to ML labels \u2014 the way to ask for a KIND of photo without knowing Photos' label vocabulary. 'food' matches Pizza, Dessert, Restaurant, Seafood, \u2026 Curated categories: food, drinks, pets, animals, nature, plants, beach, mountains, water, sky, city, architecture, vehicles, documents, people, kids, events, holidays, sports, art, music, travel, shopping, work, night, winter. Any other word still works via substring match over the library's real labels (e.g. 'sushi'). ANY-match, unioned with `label`. The response's categoryResolution reports exactly which labels each category became \u2014 check it when a result looks thin"
+      ),
       folder: external_exports.array(external_exports.string().max(1024)).max(100).optional().describe(
         "Folder name(s)/path(s) \u2014 matches photos in albums that live inside the folder; ANY-match (see list-folders for names)"
       ),
@@ -23145,6 +23233,12 @@ server.registerTool(
       ).optional().describe(
         'GPS-radius filter: "lat,lon,radiusKm" \u2014 only photos within radiusKm of the point (great-circle distance). Composes (AND) with every other filter. Requires location data: photos without GPS coordinates never match'
       ),
+      nearPhotos: external_exports.array(uuidSchema).max(500).optional().describe(
+        "Find photos taken WHERE THESE PHOTOS were taken. Pass source UUIDs (typically from a previous query); their GPS coordinates are clustered into places and every result must fall within nearPhotosRadiusKm of one. Use this instead of `near` when the location comes from photos rather than a coordinate you already know. Composes (AND) with every other filter \u2014 the sources define the PLACES, the other filters constrain the RESULTS. Photos without GPS never match, and sources without GPS define no place. The response's nearPhotos field reports the clusters that were derived"
+      ),
+      nearPhotosRadiusKm: external_exports.number().positive().max(40075).optional().describe(
+        "Radius in km around each nearPhotos cluster (default 0.15 = 150 m, about one venue/block). Raise to ~1 for a neighbourhood, ~5 for a small town. Requires nearPhotos"
+      ),
       minScore: external_exports.number().min(0).max(1).optional().describe(
         "Only photos whose Photos-computed overall aesthetic score (0\u20131) is at least this \u2014 e.g. 0.7 for 'the good ones'. Post-filter over the other filters' matches; photos without a computed score never match"
       ),
@@ -23161,16 +23255,47 @@ server.registerTool(
     outputSchema: {
       count: external_exports.number().optional(),
       returned: external_exports.number().optional(),
-      photos: external_exports.array(external_exports.object({}).passthrough()).optional()
+      photos: external_exports.array(external_exports.object({}).passthrough()).optional(),
+      categoryResolution: external_exports.object({}).passthrough().optional(),
+      nearPhotos: external_exports.object({}).passthrough().optional()
     }
   },
   withErrorHandling(async ({ library, ...filters }) => {
     const result = await manager.query(filters, library);
+    const resolutionNotes = [];
+    if (result.categoryResolution) {
+      for (const c of result.categoryResolution.categories) {
+        resolutionNotes.push(
+          c.labelCount === 0 ? `category "${c.category}" matched NO label in this library (vocabulary: ${result.categoryResolution.vocabularySize} labels) \u2014 try list-labels to see what exists` : `category "${c.category}" \u2192 ${c.labelCount} label(s): ` + c.labels.slice(0, 12).join(", ") + (c.labelCount > 12 ? `, +${c.labelCount - 12} more` : "")
+        );
+      }
+    }
+    if (result.nearPhotos) {
+      const n = result.nearPhotos;
+      resolutionNotes.push(
+        `nearPhotos: ${n.withLocation}/${n.requested} source photo(s) had GPS \u2192 ${n.clusters.length} location(s) within ${n.radiusKm} km` + (n.clusters.length ? ": " + n.clusters.slice(0, 5).map(
+          (c) => `(${c.latitude.toFixed(5)}, ${c.longitude.toFixed(5)}) \xD7${c.sourceCount}`
+        ).join(", ") : "")
+      );
+      if (n.withoutLocation.length) {
+        resolutionNotes.push(
+          `  ${n.withoutLocation.length} source photo(s) carried no GPS and defined no place`
+        );
+      }
+      if (n.notFound.length) {
+        resolutionNotes.push(`  ${n.notFound.length} source UUID(s) not found in the library`);
+      }
+    }
+    const notesBlock = resolutionNotes.length ? `
+
+${resolutionNotes.join("\n")}` : "";
     if (result.count === 0) {
-      return successResponse("No photos matched the query.", {
+      return successResponse(`No photos matched the query.${notesBlock}`, {
         count: 0,
         returned: 0,
-        photos: []
+        photos: [],
+        ...result.categoryResolution && { categoryResolution: result.categoryResolution },
+        ...result.nearPhotos && { nearPhotos: result.nearPhotos }
       });
     }
     const lines = result.photos.map((p) => {
@@ -23184,12 +23309,14 @@ server.registerTool(
     });
     const returned = result.returned ?? result.photos.length;
     const header = result.count > returned ? `Found ${result.count} photo(s), returning the first ${returned} (raise limit for more):` : `Found ${result.count} photo(s):`;
-    return successResponse(`${header}
+    return successResponse(`${header}${notesBlock}
 
 ${lines.join("\n")}`, {
       count: result.count,
       returned,
-      photos: result.photos
+      photos: result.photos,
+      ...result.categoryResolution && { categoryResolution: result.categoryResolution },
+      ...result.nearPhotos && { nearPhotos: result.nearPhotos }
     });
   }, "query")
 );
@@ -23492,6 +23619,45 @@ ${lines.join("\n")}`, { count, persons });
   }, "list-persons")
 );
 server.registerTool(
+  "list-labels",
+  {
+    description: "Use when: you want the catalog of ML classification labels Photos' object detection assigned in this library \u2014 the vocabulary behind query's label and category filters. Labels are machine-assigned (not user tags), so this is the only way to discover what actually exists before filtering. Pass contains to substring-search the vocabulary, category to see exactly which labels a category word resolves to, or limit for the top-N.\nReturns: labels with their photo counts, sorted most-used first; the unfiltered listing also returns knownCategories (the curated category words query's category filter understands), and a category-filtered listing returns categoryResolution.\nDo not use when: you want photos carrying a label \u2014 use query with the label or category filter; you want user-assigned tags \u2014 use list-keywords; or you want people \u2014 use list-persons.\nNote: a library Photos never ran analysis on (or an older library version) can have an empty vocabulary \u2014 that's a real result, not an error.",
+    inputSchema: {
+      ...libraryArg,
+      limit: external_exports.number().int().positive().max(1e5).optional().describe("Top-N labels"),
+      contains: external_exports.string().min(1).max(128).optional().describe("Only labels containing this substring (case/punctuation-insensitive)"),
+      category: external_exports.array(external_exports.string().min(1).max(128)).max(20).optional().describe(
+        "Only labels these category word(s) resolve to \u2014 the way to preview what query's category filter will actually match before running it"
+      )
+    },
+    outputSchema: {
+      count: external_exports.number().optional(),
+      returned: external_exports.number().optional(),
+      labels: external_exports.array(external_exports.object({}).passthrough()).optional(),
+      knownCategories: external_exports.array(external_exports.string()).optional(),
+      categoryResolution: external_exports.object({}).passthrough().optional()
+    }
+  },
+  withErrorHandling(async ({ library, limit, contains, category }) => {
+    const result = await manager.listLabels({ limit, contains, category }, library);
+    if (result.count === 0) {
+      const why = contains ? ` matching "${contains}"` : category?.length ? ` for category ${category.map((c) => `"${c}"`).join(", ")}` : "";
+      return successResponse(
+        `No labels${why}.` + (why ? "" : " This library has no ML labels \u2014 Photos may not have run analysis yet."),
+        { ...result }
+      );
+    }
+    const lines = result.labels.map((l) => `${l.count.toString().padStart(6)}  ${l.label}`);
+    const header = result.returned < result.count ? `${result.count} label(s), showing ${result.returned}:` : `${result.count} label(s):`;
+    const footer = result.knownCategories?.length ? `
+
+Curated category words for query's category filter: ${result.knownCategories.join(", ")}` : "";
+    return successResponse(`${header}
+
+${lines.join("\n")}${footer}`, { ...result });
+  }, "list-labels")
+);
+server.registerTool(
   "export",
   {
     description: "Use when: you want to copy one or more photos (by UUID, typically from query) out to a destination directory on disk. By default exports the original; set edited=true for the edited version, live=true to also include the live-photo video, raw=true to also include the raw image. Large batches report per-photo MCP progress notifications when the request carries a progressToken.\nReturns: the destination path, counts of files exported and skipped, the exported file paths, and a per-UUID reason for anything skipped (e.g. file already exists at the destination, UUID not found / in trash, iCloud download failed).\nDo not use when: you only need metadata or file paths rather than copies on disk \u2014 use get-photo; or you're still figuring out which photos to export \u2014 use query first.\nSafety: this is the only side-effecting tool \u2014 it writes files into the destination directory (created if missing). dest must resolve (after expanding ~ and following symlinks) to a path under your home directory, /tmp, /private/tmp, or /Volumes; anything else is rejected. With overwrite=true it OVERWRITES existing files of the same name in place; without it, existing files are skipped and reported per-UUID. If an original isn't on disk (iCloud 'Optimize Mac Storage'), the export falls back to driving Photos.app via AppleScript to download it on demand \u2014 this is slow for large batches and requires Photos.app installed, signed in to iCloud, and Automation permission granted.",
@@ -23610,6 +23776,50 @@ server.registerTool(
     }
     return successResponse(lines.join("\n"), { ...result });
   }, "add-to-album")
+);
+server.registerTool(
+  "collect-to-album",
+  {
+    description: "Use when: you have a set of photo UUIDs (typically a whole query result) and want them filed into an album in ONE call \u2014 it creates the album if missing (idempotent, optionally nested in a folder) and adds every UUID, splitting automatically into 100-photo batches. This is the normal way to finish a 'find X and put it in an album' request; use it instead of orchestrating create-album plus a hand-rolled chunking loop over add-to-album.\nReturns: the album {uuid, name, path}, albumCreated (false when an existing album was reused), requestedCount (after deduping), addedCount, added, alreadyPresent (already members \u2014 the whole operation is idempotent, so re-running is safe), notFound (UUIDs not in the library), and batches (how many add-to-album calls it took).\nDo not use when: you have 100 or fewer UUIDs and the album already exists and you want the plainest possible call \u2014 add-to-album is equivalent there; or you want photos OUT of an album \u2014 use remove-from-album.\nSafety: WRITE tool \u2014 disabled unless APPLE_PHOTOS_MCP_ENABLE_WRITES=1 (run doctor to check). Changes album membership only: photos are never copied, modified, or deleted. Max 5000 UUIDs per call. If a batch fails partway, the error reports how many photos earlier batches already added \u2014 re-running is safe. Drives Photos.app via AppleScript (launches it if needed; requires macOS Automation permission). Writes target the library currently open in Photos.app.",
+    inputSchema: {
+      album: external_exports.string().min(1).max(255).describe("Album name (or UUID of an existing album) to collect the photos into"),
+      uuid: external_exports.array(uuidSchema).min(1).max(5e3).describe("Photo UUID(s) to file (1\u20135000; duplicates are removed automatically)"),
+      folder: external_exports.string().max(1024).optional().describe(
+        'Folder path to nest a NEWLY created album under, "/"-separated (e.g. "Trips/2026"); folders are created as needed. Ignored when the album already exists'
+      ),
+      createIfMissing: external_exports.boolean().optional().describe(
+        "Default true \u2014 create the album when it doesn't exist. Pass false to require an existing album and fail otherwise (guards against a typo silently creating a second album)"
+      )
+    },
+    outputSchema: {
+      ...writeAlbumOutput,
+      albumCreated: external_exports.boolean().optional(),
+      requestedCount: external_exports.number().optional(),
+      addedCount: external_exports.number().optional(),
+      added: external_exports.array(external_exports.string()).optional(),
+      alreadyPresent: external_exports.array(external_exports.string()).optional(),
+      notFound: external_exports.array(external_exports.string()).optional(),
+      batches: external_exports.number().optional()
+    }
+  },
+  withErrorHandling(async ({ album, uuid: uuid2, folder, createIfMissing }) => {
+    const result = await manager.collectToAlbum(album, uuid2, { folder, createIfMissing });
+    const lines = [
+      `Album:           ${result.album.path} (${result.album.uuid})` + (result.albumCreated ? " \u2014 created" : " \u2014 existing album reused"),
+      `Requested:       ${result.requestedCount}${result.requestedCount < uuid2.length ? ` (${uuid2.length - result.requestedCount} duplicate(s) removed)` : ""}`,
+      `Added:           ${result.addedCount}`
+    ];
+    if (result.alreadyPresent.length) {
+      lines.push(`Already present: ${result.alreadyPresent.length}`);
+    }
+    if (result.notFound.length) {
+      lines.push(
+        `Not found:       ${result.notFound.length} \u2014 ${result.notFound.slice(0, 10).join(", ")}` + (result.notFound.length > 10 ? ", \u2026" : "")
+      );
+    }
+    lines.push(`Batches:         ${result.batches}`);
+    return successResponse(lines.join("\n"), { ...result });
+  }, "collect-to-album")
 );
 server.registerTool(
   "remove-from-album",

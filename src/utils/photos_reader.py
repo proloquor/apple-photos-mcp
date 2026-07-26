@@ -375,6 +375,389 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * 6371.0088 * math.asin(math.sqrt(a))
 
 
+# ---------------------------------------------------------------------------
+# Semantic categories -> Photos ML labels
+# ---------------------------------------------------------------------------
+#
+# Photos' object-detection vocabulary is a fixed set of ~1000 fine-grained
+# labels ("Pizza", "Dessert", "Cappuccino") with no notion of a parent
+# category, and the QueryOptions `label` filter is exact whole-string. So
+# "find my food photos" is unanswerable without a mapping layer: the useful
+# category words are precisely the ones that are NOT labels.
+#
+# Each entry seeds a category with the fine-grained labels that belong to it.
+# Seeds are matched case-insensitively against the labels the library actually
+# has, and anything that isn't present is dropped — so an over-broad seed list
+# costs nothing and a seed list can safely span macOS versions with different
+# vocabularies. Seeds are deliberately generous for that reason.
+#
+# Resolution is seeds UNION substring, so an uncurated category still works
+# ("sushi" substring-matches the "Sushi" label). See _resolve_categories.
+CATEGORY_LABELS: dict[str, tuple[str, ...]] = {
+    "food": (
+        "Food", "Meal", "Dish", "Cuisine", "Breakfast", "Lunch", "Dinner", "Brunch",
+        "Dessert", "Cake", "Cupcake", "Pie", "Tart", "Cookie", "Biscuit", "Pastry",
+        "Baked Goods", "Bread", "Toast", "Bagel", "Croissant", "Donut", "Doughnut",
+        "Ice Cream", "Chocolate", "Candy", "Confectionery", "Pudding", "Waffle",
+        "Pancake", "Pizza", "Burger", "Hamburger", "Cheeseburger", "Sandwich",
+        "Hot Dog", "Taco", "Burrito", "Nachos", "Quesadilla", "Sushi", "Sashimi",
+        "Ramen", "Noodle", "Pasta", "Spaghetti", "Lasagna", "Rice", "Curry",
+        "Dumpling", "Salad", "Soup", "Stew", "Fries", "French Fries", "Popcorn",
+        "Snack", "Cheese", "Egg", "Omelette", "Bacon", "Meat", "Steak", "Beef",
+        "Chicken", "Pork", "Barbecue", "Grill", "Seafood", "Fish", "Shrimp",
+        "Lobster", "Crab", "Oyster", "Fruit", "Apple", "Banana", "Orange",
+        "Strawberry", "Berry", "Grape", "Watermelon", "Vegetable", "Salad Bar",
+        "Tomato", "Avocado", "Potato", "Corn", "Restaurant", "Cafe", "Café",
+        "Diner", "Bakery", "Buffet", "Food Court", "Menu", "Tableware",
+        "Dining Table", "Plate", "Bowl", "Fork", "Knife", "Spoon", "Chopsticks",
+        "Picnic", "Kitchen",
+    ),
+    "drinks": (
+        "Drink", "Beverage", "Cocktail", "Alcohol", "Wine", "Wine Glass", "Beer",
+        "Beer Glass", "Whisky", "Whiskey", "Champagne", "Cider", "Coffee",
+        "Espresso", "Cappuccino", "Latte", "Coffee Cup", "Tea", "Teapot", "Juice",
+        "Smoothie", "Soft Drink", "Soda", "Water Bottle", "Bottle", "Cup", "Mug",
+        "Glass", "Bar", "Pub", "Brewery", "Winery", "Coffeehouse", "Barista",
+    ),
+    "pets": (
+        "Pet", "Dog", "Puppy", "Cat", "Kitten", "Rabbit", "Hamster", "Guinea Pig",
+        "Ferret", "Parrot", "Parakeet", "Aquarium Fish", "Goldfish", "Reptile",
+        "Lizard", "Turtle", "Snake", "Leash", "Dog Collar", "Kennel",
+    ),
+    "animals": (
+        "Animal", "Wildlife", "Mammal", "Bird", "Dog", "Cat", "Horse", "Cow",
+        "Sheep", "Goat", "Pig", "Deer", "Bear", "Fox", "Wolf", "Squirrel",
+        "Rabbit", "Elephant", "Lion", "Tiger", "Giraffe", "Zebra", "Monkey",
+        "Whale", "Dolphin", "Fish", "Shark", "Reptile", "Lizard", "Snake",
+        "Turtle", "Frog", "Insect", "Butterfly", "Bee", "Spider", "Zoo",
+        "Duck", "Goose", "Swan", "Owl", "Eagle", "Penguin", "Seal",
+    ),
+    "nature": (
+        "Nature", "Landscape", "Outdoor", "Tree", "Forest", "Woodland", "Jungle",
+        "Grass", "Meadow", "Field", "Plant", "Leaf", "Flower", "Garden", "Park",
+        "Mountain", "Hill", "Valley", "Cliff", "Canyon", "Desert", "Dune",
+        "Rock", "Cave", "Waterfall", "River", "Stream", "Lake", "Pond", "Sea",
+        "Ocean", "Beach", "Coast", "Island", "Sky", "Cloud", "Sunset", "Sunrise",
+        "Rainbow", "Snow", "Ice", "Glacier", "Autumn", "Foliage",
+    ),
+    "plants": (
+        "Plant", "Flower", "Blossom", "Bloom", "Rose", "Tulip", "Sunflower",
+        "Orchid", "Lily", "Daisy", "Bouquet", "Houseplant", "Succulent",
+        "Cactus", "Tree", "Leaf", "Fern", "Moss", "Garden", "Greenhouse",
+        "Vine", "Shrub", "Bonsai",
+    ),
+    "beach": (
+        "Beach", "Sand", "Ocean", "Sea", "Coast", "Shore", "Wave", "Surf",
+        "Surfing", "Swimming", "Swimsuit", "Sunbathing", "Palm Tree", "Island",
+        "Boardwalk", "Pier", "Seashell", "Lighthouse",
+    ),
+    "mountains": (
+        "Mountain", "Mountain Range", "Peak", "Summit", "Hill", "Cliff", "Valley",
+        "Canyon", "Hiking", "Trail", "Backpacking", "Climbing", "Snow", "Glacier",
+        "Alpine", "Ski", "Skiing", "Snowboarding",
+    ),
+    "water": (
+        "Water", "Ocean", "Sea", "Lake", "River", "Stream", "Pond", "Waterfall",
+        "Wave", "Pool", "Swimming Pool", "Fountain", "Harbor", "Marina", "Boat",
+        "Sailboat", "Yacht", "Ship", "Kayak", "Canoe", "Reflection",
+    ),
+    "sky": (
+        "Sky", "Cloud", "Sunset", "Sunrise", "Dusk", "Dawn", "Twilight", "Star",
+        "Moon", "Night Sky", "Milky Way", "Rainbow", "Lightning", "Storm",
+        "Fog", "Mist", "Aurora", "Eclipse",
+    ),
+    "city": (
+        "City", "Cityscape", "Urban", "Street", "Skyline", "Skyscraper",
+        "Downtown", "Building", "Architecture", "Bridge", "Road", "Sidewalk",
+        "Traffic", "Crosswalk", "Alley", "Plaza", "Square", "Subway",
+        "Train Station", "Bus Stop", "Storefront", "Neon", "Graffiti",
+    ),
+    "architecture": (
+        "Architecture", "Building", "House", "Home", "Apartment", "Skyscraper",
+        "Tower", "Church", "Cathedral", "Temple", "Mosque", "Castle", "Palace",
+        "Monument", "Museum", "Bridge", "Arch", "Column", "Dome", "Staircase",
+        "Window", "Door", "Facade", "Ruins", "Interior Design",
+    ),
+    "vehicles": (
+        "Vehicle", "Car", "Truck", "Bus", "Van", "Motorcycle", "Scooter",
+        "Bicycle", "Bike", "Train", "Tram", "Subway", "Airplane", "Aircraft",
+        "Helicopter", "Boat", "Ship", "Sailboat", "Yacht", "Ferry", "Tractor",
+        "Wheel", "Tire", "License Plate", "Traffic", "Road",
+    ),
+    "documents": (
+        "Text", "Document", "Paper", "Book", "Magazine", "Newspaper", "Letter",
+        "Receipt", "Invoice", "Ticket", "Business Card", "Menu", "Sign",
+        "Poster", "Label", "Handwriting", "Whiteboard", "Blackboard", "Notebook",
+        "Calendar", "Map", "Chart", "Diagram", "Screenshot", "Envelope",
+    ),
+    "people": (
+        "People", "Person", "Face", "Portrait", "Selfie", "Group Photo", "Crowd",
+        "Child", "Baby", "Toddler", "Man", "Woman", "Smile", "Hand", "Hair",
+        "Sunglasses", "Hat", "Clothing", "Dress", "Suit",
+    ),
+    "kids": (
+        "Baby", "Infant", "Toddler", "Child", "Children", "Kid", "Playground",
+        "Toy", "Doll", "Stuffed Animal", "Teddy Bear", "Stroller", "Crib",
+        "Balloon", "Playing", "School", "Classroom",
+    ),
+    "events": (
+        "Party", "Celebration", "Birthday", "Birthday Cake", "Wedding", "Bride",
+        "Groom", "Graduation", "Ceremony", "Anniversary", "Festival", "Parade",
+        "Concert", "Performance", "Stage", "Confetti", "Balloon", "Fireworks",
+        "Christmas", "Christmas Tree", "Halloween", "Pumpkin", "Easter",
+        "Thanksgiving", "New Year", "Gift", "Toast",
+    ),
+    "holidays": (
+        "Christmas", "Christmas Tree", "Ornament", "Santa Claus", "Halloween",
+        "Pumpkin", "Jack-o'-lantern", "Costume", "Easter", "Thanksgiving",
+        "New Year", "Fireworks", "Menorah", "Hanukkah", "Diwali", "Lantern",
+        "Gift", "Wreath", "Holiday",
+    ),
+    "sports": (
+        "Sport", "Sports", "Athlete", "Team", "Stadium", "Arena", "Field",
+        "Court", "Football", "Soccer", "Basketball", "Baseball", "Tennis",
+        "Golf", "Hockey", "Volleyball", "Rugby", "Cricket", "Running",
+        "Marathon", "Cycling", "Swimming", "Surfing", "Skiing", "Snowboarding",
+        "Skateboarding", "Climbing", "Boxing", "Yoga", "Gym", "Fitness",
+        "Exercise", "Ball", "Bicycle",
+    ),
+    "art": (
+        "Art", "Painting", "Drawing", "Sketch", "Illustration", "Sculpture",
+        "Statue", "Mural", "Graffiti", "Street Art", "Museum", "Gallery",
+        "Exhibition", "Craft", "Pottery", "Ceramic", "Textile", "Collage",
+        "Calligraphy", "Tattoo",
+    ),
+    "music": (
+        "Music", "Musical Instrument", "Guitar", "Piano", "Keyboard", "Drum",
+        "Violin", "Cello", "Saxophone", "Trumpet", "Flute", "Microphone",
+        "Concert", "Band", "Orchestra", "Stage", "Speaker", "Headphones",
+        "Vinyl", "Record", "DJ",
+    ),
+    "travel": (
+        "Travel", "Vacation", "Tourism", "Landmark", "Monument", "Airport",
+        "Airplane", "Luggage", "Suitcase", "Backpack", "Passport", "Map",
+        "Hotel", "Resort", "Beach", "Museum", "Tour", "Train Station",
+        "Cruise", "Ship", "Camping", "Tent", "Road Trip",
+    ),
+    "shopping": (
+        "Shopping", "Store", "Shop", "Storefront", "Market", "Supermarket",
+        "Grocery", "Mall", "Boutique", "Shelf", "Product", "Price Tag",
+        "Shopping Cart", "Shopping Bag", "Checkout", "Display", "Window Display",
+    ),
+    "work": (
+        "Office", "Desk", "Computer", "Laptop", "Monitor", "Keyboard", "Mouse",
+        "Meeting", "Conference", "Presentation", "Whiteboard", "Chart",
+        "Notebook", "Pen", "Coworking", "Workspace", "Business", "Suit",
+        "Handshake", "Construction", "Tool", "Workshop",
+    ),
+    "night": (
+        "Night", "Night Sky", "Dark", "Darkness", "Neon", "Light", "Lights",
+        "City Lights", "Star", "Moon", "Milky Way", "Fireworks", "Candle",
+        "Bonfire", "Campfire", "Lantern", "Streetlight", "Long Exposure",
+    ),
+    "winter": (
+        "Snow", "Snowfall", "Snowman", "Ice", "Icicle", "Frost", "Glacier",
+        "Winter", "Ski", "Skiing", "Snowboarding", "Sled", "Ice Skating",
+        "Scarf", "Mittens", "Fireplace", "Blizzard",
+    ),
+}
+
+
+def _normalize_label(value: str) -> str:
+    """Casefold + collapse whitespace/punctuation so seed lists survive small
+    vocabulary differences ("Jack-o'-lantern" vs "jack o lantern")."""
+    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+
+def _library_labels(db) -> dict[str, int]:
+    """The label vocabulary this library actually has, with photo counts.
+
+    osxphotos exposes labels_as_dict on modern Photos libraries; older
+    library versions (and libraries Photos never ran analysis on) may not
+    have the table at all, in which case there is simply no vocabulary.
+    """
+    for attr in ("labels_as_dict", "labels_normalized_as_dict"):
+        counts = getattr(db, attr, None)
+        if counts:
+            try:
+                return {str(k): _normalize_count(v) for k, v in counts.items()}
+            except Exception:  # noqa: BLE001
+                continue
+    labels = getattr(db, "labels", None) or []
+    return {str(label): 0 for label in labels}
+
+
+def _resolve_categories(db, categories: list[str]) -> tuple[list[str], dict]:
+    """Expand semantic category words into the library's real ML labels.
+
+    Two matching passes, unioned per category:
+      1. Curated seeds (CATEGORY_LABELS), intersected with the library's
+         vocabulary so dead seeds never reach the query.
+      2. Substring — any library label containing the category word. This is
+         what makes uncurated categories ("sushi", "cactus") work, and it also
+         picks up version-specific labels the seed list predates
+         ("Fast Food" and "Seafood" both match "food").
+
+    Returns (labels, report) where report explains, per category, exactly what
+    it resolved to — an agent needs that to tell "no such category" apart from
+    "category is real but the library has no such photos".
+    """
+    vocabulary = _library_labels(db)
+    # normalized form -> canonical label as the library spells it
+    by_normalized: dict[str, str] = {}
+    for label in vocabulary:
+        by_normalized.setdefault(_normalize_label(label), label)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    per_category: list[dict] = []
+    unmatched: list[str] = []
+
+    for raw in categories:
+        category = raw.strip()
+        if not category:
+            continue
+        norm = _normalize_label(category)
+        seeds = CATEGORY_LABELS.get(norm, ())
+        matched: list[str] = []
+        matched_seen: set[str] = set()
+
+        def _take(label: str) -> None:
+            if label not in matched_seen:
+                matched_seen.add(label)
+                matched.append(label)
+
+        for seed in seeds:
+            canonical = by_normalized.get(_normalize_label(seed))
+            if canonical:
+                _take(canonical)
+        if norm:
+            # Substring pass over the normalized vocabulary. Padding both sides
+            # keeps "art" from matching "Heart"/"Cart" while still allowing the
+            # multi-word "Street Art"; a bare equality check would miss those.
+            for label_norm, canonical in by_normalized.items():
+                if norm == label_norm or re.search(
+                    rf"(^|\s){re.escape(norm)}(\s|$)", label_norm
+                ):
+                    _take(canonical)
+        # Sort by how many photos carry the label so the report leads with the
+        # labels that actually matter in this library.
+        matched.sort(key=lambda label: (-vocabulary.get(label, 0), label))
+        per_category.append(
+            {
+                "category": category,
+                "curated": norm in CATEGORY_LABELS,
+                "labels": matched,
+                "labelCount": len(matched),
+            }
+        )
+        if not matched:
+            unmatched.append(category)
+        for label in matched:
+            if label not in seen:
+                seen.add(label)
+                resolved.append(label)
+
+    report = {
+        "categories": per_category,
+        "resolvedLabels": resolved,
+        "unmatchedCategories": unmatched,
+        "vocabularySize": len(vocabulary),
+    }
+    return resolved, report
+
+
+# ---------------------------------------------------------------------------
+# Location clustering ("photos taken where these photos were taken")
+# ---------------------------------------------------------------------------
+
+def _unit_vector(lat: float, lon: float) -> tuple[float, float, float]:
+    """WGS-84 lat/lon as a unit vector on the sphere."""
+    phi, lam = math.radians(lat), math.radians(lon)
+    cos_phi = math.cos(phi)
+    return (cos_phi * math.cos(lam), cos_phi * math.sin(lam), math.sin(phi))
+
+
+def _vector_centroid(points: list[tuple[float, float]]) -> tuple[float, float]:
+    """Mean of lat/lon points, computed in 3-space.
+
+    Averaging degrees directly breaks across the antimeridian (a cluster
+    straddling ±180 averages to the wrong side of the planet) and near the
+    poles. Averaging unit vectors and projecting back is correct everywhere.
+    """
+    x = y = z = 0.0
+    for lat, lon in points:
+        vx, vy, vz = _unit_vector(lat, lon)
+        x += vx
+        y += vy
+        z += vz
+    n = len(points)
+    x, y, z = x / n, y / n, z / n
+    norm = math.sqrt(x * x + y * y + z * z)
+    if norm < 1e-12:
+        # Antipodal points cancel out; no meaningful centroid, so fall back to
+        # the first point rather than emitting a garbage coordinate.
+        return points[0]
+    x, y, z = x / norm, y / norm, z / norm
+    return (math.degrees(math.asin(z)), math.degrees(math.atan2(y, x)))
+
+
+def _cluster_locations(
+    points: list[tuple[float, float]], radius_km: float
+) -> list[dict]:
+    """Group nearby coordinates into clusters, single-linkage.
+
+    A photo trip produces tight knots of coordinates (one per venue) with big
+    gaps between them, so single-linkage at the search radius is both the
+    cheapest and the most faithful model: two points join when they are within
+    radius_km of each other, which merges a restaurant's worth of GPS jitter
+    into one place without ever bridging two venues that are further apart
+    than the radius the caller asked for.
+    """
+    n = len(points)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    for i in range(n):
+        lat_i, lon_i = points[i]
+        for j in range(i + 1, n):
+            lat_j, lon_j = points[j]
+            if _haversine_km(lat_i, lon_i, lat_j, lon_j) <= radius_km:
+                union(i, j)
+
+    groups: dict[int, list[tuple[float, float]]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(points[i])
+
+    clusters = []
+    for members in groups.values():
+        lat, lon = _vector_centroid(members)
+        spread = max(
+            (_haversine_km(lat, lon, mlat, mlon) for mlat, mlon in members),
+            default=0.0,
+        )
+        clusters.append(
+            {
+                "latitude": round(lat, 6),
+                "longitude": round(lon, 6),
+                "sourceCount": len(members),
+                "spreadKm": round(spread, 4),
+            }
+        )
+    clusters.sort(key=lambda c: -c["sourceCount"])
+    return clusters
+
+
 def _photo_detail(p) -> dict:
     """Full projection of a PhotoInfo for detail responses."""
     place = p.place
@@ -554,15 +937,118 @@ def cmd_library_info(args):
     }
 
 
+DEFAULT_NEAR_PHOTOS_RADIUS_KM = 0.15
+
+
+def _near_photo_clusters(db, uuids: list[str], radius_km: float) -> tuple[list[dict], dict]:
+    """Turn a set of source photo UUIDs into the location clusters they occupy.
+
+    The source photos are looked up independently of the caller's other
+    filters — that is the whole point of the feature. "Photos taken where the
+    food photos were taken" means the food photos define the *places*, and the
+    surrounding filters then apply to the *results*, which are usually a
+    different set of photos entirely.
+    """
+    requested = list(dict.fromkeys(uuids))
+    found = {p.uuid: p for p in db.photos(uuid=requested, intrash=False)}
+    points: list[tuple[float, float]] = []
+    located: list[str] = []
+    without_location: list[str] = []
+    for u in requested:
+        p = found.get(u)
+        if p is None:
+            continue
+        if p.latitude is not None and p.longitude is not None:
+            points.append((p.latitude, p.longitude))
+            located.append(u)
+        else:
+            without_location.append(u)
+    clusters = _cluster_locations(points, radius_km) if points else []
+    report = {
+        "requested": len(requested),
+        "resolved": len(found),
+        "withLocation": len(located),
+        "notFound": [u for u in requested if u not in found],
+        "withoutLocation": without_location,
+        "radiusKm": radius_km,
+        "clusters": clusters,
+    }
+    return clusters, report
+
+
 def cmd_query(args):
     """Run a query against the library and return matching photos."""
     db = _open_db(args.library)
+
+    # --- semantic categories -> ML labels -------------------------------
+    # Resolved against the library's real vocabulary and merged into the
+    # label filter, which osxphotos ANY-matches. Resolution happens here
+    # (not in _query_options) because it needs the open database.
+    category_report = None
+    if getattr(args, "category", None):
+        resolved, category_report = _resolve_categories(db, args.category)
+        if not resolved:
+            # Every requested category matched nothing in this library's
+            # vocabulary. Falling through would drop the filter entirely and
+            # return the whole library — the opposite of what was asked. Return
+            # an honest empty result and let the report explain why.
+            return {
+                "count": 0,
+                "returned": 0,
+                "photos": [],
+                "categoryResolution": category_report,
+            }
+        args.label = list(dict.fromkeys(list(args.label or []) + resolved))
+
+    # --- near-photos: cluster the source photos' coordinates ------------
+    near_clusters: list[dict] = []
+    near_report = None
+    if getattr(args, "near_photos", None):
+        near_radius = (
+            args.near_photos_radius
+            if args.near_photos_radius is not None
+            else DEFAULT_NEAR_PHOTOS_RADIUS_KM
+        )
+        if not 0.0 < near_radius <= 40075.0:
+            raise ValueError(
+                f"near-photos-radius must be > 0 and <= 40075 km: {near_radius}"
+            )
+        near_clusters, near_report = _near_photo_clusters(
+            db, args.near_photos, near_radius
+        )
+        if not near_clusters:
+            # No source photo carried GPS data, so there is no location to
+            # match against. Same reasoning as the category case: silently
+            # dropping the filter would return far too much.
+            result = {
+                "count": 0,
+                "returned": 0,
+                "photos": [],
+                "nearPhotos": near_report,
+            }
+            if category_report is not None:
+                result["categoryResolution"] = category_report
+            return result
+
     options = _query_options(args)
     photos = db.query(options)
 
     # --- post-filters (no QueryOptions equivalent) — applied BEFORE the total
     # count and the limit slice, so `count` reflects what actually matched and
     # they compose (AND) with every QueryOptions filter above. ---
+    if near_clusters:
+        radius_km = near_report["radiusKm"]
+        photos = [
+            p
+            for p in photos
+            if p.latitude is not None
+            and p.longitude is not None
+            and any(
+                _haversine_km(c["latitude"], c["longitude"], p.latitude, p.longitude)
+                <= radius_km
+                for c in near_clusters
+            )
+        ]
     if args.near:
         lat, lon, radius_km = _parse_near(args.near)
         photos = [
@@ -604,10 +1090,62 @@ def cmd_query(args):
     limit = args.limit if args.limit and args.limit > 0 else DEFAULT_QUERY_LIMIT
     page = photos[:limit]
 
-    return {
+    result = {
         "count": total,
         "returned": len(page),
         "photos": [_photo_summary(p) for p in page],
+    }
+    # Only present when the caller used the feature — an agent needs to see
+    # which labels a category actually became, and which places a near-photos
+    # set resolved to, to judge whether a thin result means "wrong filter" or
+    # "no such photos".
+    if category_report is not None:
+        result["categoryResolution"] = category_report
+    if near_report is not None:
+        result["nearPhotos"] = near_report
+    return result
+
+
+def cmd_list_labels(args):
+    """The library's ML label vocabulary with photo counts.
+
+    The discovery counterpart to list-keywords/list-persons: labels are
+    assigned by Photos' object detection rather than by the user, so there is
+    otherwise no way to find out what this library's vocabulary contains
+    before filtering on it.
+    """
+    db = _open_db(args.library)
+    vocabulary = _library_labels(db)
+    items = [{"label": k, "count": v} for k, v in vocabulary.items()]
+
+    if args.contains:
+        needle = _normalize_label(args.contains)
+        items = [i for i in items if needle in _normalize_label(i["label"])]
+
+    if args.category:
+        resolved, report = _resolve_categories(db, args.category)
+        allowed = set(resolved)
+        items = [i for i in items if i["label"] in allowed]
+        items.sort(key=lambda x: (-x["count"], x["label"]))
+        total = len(items)
+        if args.limit and args.limit > 0:
+            items = items[: args.limit]
+        return {
+            "count": total,
+            "returned": len(items),
+            "labels": items,
+            "categoryResolution": report,
+        }
+
+    items.sort(key=lambda x: (-x["count"], x["label"]))
+    total = len(items)
+    if args.limit and args.limit > 0:
+        items = items[: args.limit]
+    return {
+        "count": total,
+        "returned": len(items),
+        "labels": items,
+        "knownCategories": sorted(CATEGORY_LABELS),
     }
 
 
@@ -1675,6 +2213,13 @@ def _add_query_filters(p: argparse.ArgumentParser) -> None:
     p.add_argument("--added-in-last", help='Imported within a duration ("7d", "24h")')
     # --- content/organization filters ---
     p.add_argument("--label", action="append", help="Filter by ML label (repeatable)")
+    p.add_argument(
+        "--category",
+        action="append",
+        help="Semantic category expanded to ML labels, e.g. food (repeatable). "
+        "Curated categories use a seed list; anything else falls back to "
+        "substring matching over the library's real label vocabulary",
+    )
     p.add_argument("--folder", action="append", help="Albums in folder (repeatable)")
     p.add_argument("--place", action="append", help="Place-name substring (repeatable)")
     p.add_argument("--has-location", action="store_true", help="Only photos with GPS data")
@@ -1698,6 +2243,19 @@ def _add_query_filters(p: argparse.ArgumentParser) -> None:
         "--near",
         help='GPS-radius filter: "lat,lon,radiusKm" (haversine post-filter; '
         "photos without location never match)",
+    )
+    p.add_argument(
+        "--near-photos",
+        action="append",
+        help="Source photo UUID whose location defines where to search "
+        "(repeatable). Their coordinates are clustered and every result must "
+        "fall within --near-photos-radius of a cluster",
+    )
+    p.add_argument(
+        "--near-photos-radius",
+        type=float,
+        help="Radius in km around each --near-photos cluster "
+        f"(default {DEFAULT_NEAR_PHOTOS_RADIUS_KM})",
     )
     p.add_argument(
         "--min-score",
@@ -1771,6 +2329,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list-persons")
     _add_library(p)
     p.add_argument("--limit", type=int)
+
+    p = sub.add_parser("list-labels")
+    _add_library(p)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--contains", help="Only labels containing this substring")
+    p.add_argument(
+        "--category",
+        action="append",
+        help="Only labels this category resolves to (repeatable)",
+    )
 
     p = sub.add_parser("export")
     _add_library(p)
@@ -1853,6 +2421,7 @@ HANDLERS = {
     "list-folders": cmd_list_folders,
     "list-keywords": cmd_list_keywords,
     "list-persons": cmd_list_persons,
+    "list-labels": cmd_list_labels,
     "export": cmd_export,
     # photoscript-backed read (not gated)
     "get-selected-photos": cmd_get_selected_photos,
